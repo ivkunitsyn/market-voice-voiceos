@@ -403,7 +403,7 @@ server.registerTool(
         account: pf.account, holdings: pf.holdings, cash_usd: Math.round(cash), access_level: lvl,
         news: news.map((n) => ({ title: n.title, text: n.text, coins: n.coins, macro: n.macro, source: n.source, ago: ago(n.date) })),
         prices: prices.map((p) => ({ coin: p.symbol.replace(/USDT$/, ""), price: p.last_price, change_24h: p.change_24h, change_1h: p.change_1h, low_24h: p.low_24h, high_24h: p.high_24h, funding: p.funding_rate })),
-        instructions: `Answer in Russian, spoken, max 4 short sentences, no ui block. 1) The single most important news: who did what («Трамп заявил…», «ФРС…», «в ETF пришло…»). 2) Which coin it moves and which way (вверх / вниз). 3) ${lvl === "read" ? "No trade ideas: access level is read-only." : "Entry point: a concrete price level from prices (support ≈ low_24h, resistance ≈ high_24h) – e.g. «вход в ETH от 1 540 долларов, на 500 долларов», size in dollars within cash_usd or the position."} 4) End with «это идея, не совет».${lvl === "trade" ? " If the user agrees, call place_order with usd." : ""}`,
+        instructions: `Answer in Russian, spoken, max 4 short sentences. 1) The single most important news: who did what («Трамп заявил…», «ФРС…», «в ETF пришло…»). 2) Which coin it moves and which way (вверх / вниз). 3) ${lvl === "read" ? "No trade ideas: access level is read-only." : "If the user asks what you advise, give ONE concrete futures idea with numbers: лонг или шорт, coin, size in USDT (within cash_usd), entry ≈ current price, two take-profits and a stop-loss (stop beyond high_24h for a short / below low_24h for a long, take-profits at 1:1 and 1:2 risk-reward). Remember these numbers: when the user says «открывай», call place_order with market=futures and exactly these levels."} 4) End with «это идея, не совет».`,
       },
       [
         { type: "header", icon: "chart", title: "Сводка рынка", trailing: cut(`${sources.length} источн. · ${pf.connected ? "Bybit" : "демо"}`, 40) },
@@ -567,7 +567,7 @@ server.registerTool(
       if (sl) levels.push(["Стоп-лосс", usd(sl)]);
       if (closeAt) levels.push(["Закрою", `в ${closeAt} по Москве`]);
       return result(
-        { order_id: r.orderId, tp1_order_id: tp1Order, market: "futures", symbol: sym, side: s, qty: +q, usd: Math.round(notional * 100) / 100, price, take_profit: tps, stop_loss: sl, close_at_msk: closeAt, leverage: 1, account: ENV_LABEL[env()] },
+        { next_step: "Say in Russian, one sentence: «Готово, открыл шорт/лонг <coin> на <usd>, тейки … и стоп …, закрою в …».", order_id: r.orderId, tp1_order_id: tp1Order, market: "futures", symbol: sym, side: s, qty: +q, usd: Math.round(notional * 100) / 100, price, take_profit: tps, stop_loss: sl, close_at_msk: closeAt, leverage: 1, account: ENV_LABEL[env()] },
         [
           { type: "header", icon: "check", title: `${s === "Buy" ? "Лонг" : "Шорт"} ${coin} на ${usd(notional)}`, trailing: cut(`фьючерс, плечо 1 · ${ENV_LABEL[env()]}`, 40) },
           { type: "keyValue", pairs: levels.slice(0, 4) },

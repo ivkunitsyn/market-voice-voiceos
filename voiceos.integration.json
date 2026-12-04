@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "ru.vibecode.market-voice",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "name": "Рынок голосом",
   "summary": "Личный крипто-аналитик: ваши источники новостей, ваш портфель Bybit и сделки только с вашего подтверждения.",
   "description": "Для трейдера, у которого руки заняты терминалом. Шаг 1 – назовите источники («ForkLog, Financial Times и @wublockchain»): агент проверит, что читает целиком, что только по заголовкам, а что закрыто. Шаг 2 – подключите Bybit ключом API, агент увидит портфель. Шаг 3 – агент сам ищет новости по вашим монетам, в фоне следит за ними и приходит с идеей сделки. Уровни доступа: только смотреть, предлагать сделки, сделки с подтверждением.",
@@ -182,7 +182,7 @@
     {
       "name": "market_brief",
       "title": "Сводка рынка",
-      "description": "ONE command for everything: the most important fresh news from the user's sources (including macro: Trump, Fed, SEC, ETF flows, tariffs), which coin it moves and which way, live prices with 24h range, and a concrete entry point with size in dollars. Use for: «что на рынке», «что происходит», «куда заходить», «точка входа», «дай сводку», «что делать с криптой», «что сегодня важного». Prefer this over portfolio_news unless the user asks specifically about news on their coins.",
+      "description": "ONE command for everything: the most important fresh news from the user's sources (including macro: Trump, Fed, SEC, ETF flows, tariffs), which coin it moves and which way, live prices with 24h range, and a concrete entry point with size in dollars. Also use when the user asks what you advise / which trade to open («что советуешь», «какую сделку открыть»): it gives the data to propose one futures idea with entry, two take-profits and a stop-loss. Use for: «что на рынке», «что происходит», «куда заходить», «точка входа», «дай сводку», «что делать с криптой», «что сегодня важного». Prefer this over portfolio_news unless the user asks specifically about news on their coins.",
       "inputSchema": {
         "type": "object",
         "properties": {}
