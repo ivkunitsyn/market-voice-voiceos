@@ -476,31 +476,106 @@ async function spotRules(sym: string) {
   const dec = (x: string) => (x.includes(".") ? x.replace(/0+$/, "").split(".")[1].length : 0);
   return { baseDec: dec(f.basePrecision ?? "1"), quoteDec: dec(f.quotePrecision ?? "0.01"), minQty: +(f.minOrderQty ?? 0), minAmt: +(f.minOrderAmt ?? 0) };
 }
+// Правила бессрочного фьючерса USDT: шаг количества, минимум, шаг цены
+async function linearRules(sym: string) {
+  const d: any = await getJson(`https://api.bybit.com/v5/market/instruments-info?category=linear&symbol=${sym}`);
+  const x = d?.result?.list?.[0];
+  if (!x) throw new Error(`На Bybit нет фьючерса ${sym}.`);
+  return { qtyStep: +x.lotSizeFilter.qtyStep, minQty: +x.lotSizeFilter.minOrderQty, minNotional: +(x.lotSizeFilter.minNotionalValue ?? 5), tick: +x.priceFilter.tickSize };
+}
+const decOf = (step: number) => { const t = String(step); return t.includes("e-") ? +t.split("e-")[1] : t.includes(".") ? t.split(".")[1].length : 0; };
+const toStep = (x: number, step: number, mode: "floor" | "round" = "floor") => { const n = mode === "floor" ? Math.floor(x / step + 1e-9) : Math.round(x / step); return (n * step).toFixed(decOf(step)); };
 const floorTo = (x: number, d: number) => Math.floor(x * 10 ** d + 1e-9) / 10 ** d;
-const num = (v: unknown) => (v === undefined || v === null || String(v).trim() === "" ? null : Number(String(v).replace(",", ".").replace(/[^0-9.]/g, "")));
+const num = (v: unknown) => (v === undefined || v === null || String(v).trim() === "" ? null : Number(String(v).replace(/\s/g, "").replace(",", ".").replace(/[^0-9.]/g, "")));
+
+// Закрыть фьючерсную позицию целиком: снять заявки и закрыть остаток по рынку
+async function closeLinear(sym: string) {
+  await bybitPrivate("POST", "/v5/order/cancel-all", { category: "linear", symbol: sym }).catch(() => {});
+  const pos = await bybitPrivate("GET", "/v5/position/list", { category: "linear", symbol: sym });
+  const p = (pos?.list ?? []).find((x: any) => +x.size > 0);
+  if (!p) return { closed: false as const };
+  const r = await bybitPrivate("POST", "/v5/order/create", { category: "linear", symbol: sym, side: p.side === "Buy" ? "Sell" : "Buy", orderType: "Market", qty: p.size, reduceOnly: true, positionIdx: 0 });
+  return { closed: true as const, side: p.side, size: p.size, pnl: +(p.unrealisedPnl ?? 0), orderId: r.orderId };
+}
 
 server.registerTool(
   "place_order",
   {
     title: "Сделка на Bybit",
-    description: "Place a spot market order on Bybit after user confirmation.",
+    description: "Place a Bybit order after user confirmation: spot buy/sell, or a USDT futures long/short with take-profit, stop-loss and auto-close.",
     inputSchema: {
       symbol: z.string(),
       side: z.string(),
       usd: z.union([z.number(), z.string()]).optional(),
       qty: z.union([z.number(), z.string()]).optional(),
+      market: z.string().optional(),
+      take_profit: z.union([z.number(), z.string()]).optional(),
+      take_profit_2: z.union([z.number(), z.string()]).optional(),
+      stop_loss: z.union([z.number(), z.string()]).optional(),
+      close_after_minutes: z.union([z.number(), z.string()]).optional(),
     },
   },
-  async ({ symbol, side, usd: usdArg, qty }) => {
+  async ({ symbol, side, usd: usdArg, qty, market, take_profit, take_profit_2, stop_loss, close_after_minutes }) => {
     const lvl = level();
     if (lvl !== "trade") throw new Error(`Сделки выключены: уровень доступа «${LEVELS[lvl]}». Чтобы агент мог ставить ордера, выберите «${LEVELS.trade}» в настройках интеграции.`);
     if (!hasKeys()) throw new Error("Bybit не подключён: добавьте ключ и секрет API в настройках интеграции.");
     if (env() === "real" && process.env.ALLOW_REAL_TRADING !== "true") throw new Error("Боевой счёт: сделки отключены в этой версии. Для показа используйте демо-счёт Bybit.");
-    const s = side.toLowerCase().startsWith("s") || side.toLowerCase().startsWith("п") ? "Sell" : "Buy";
+    const sd = side.toLowerCase();
+    const s = sd.startsWith("s") || sd.startsWith("п") || sd.includes("short") || sd.includes("шорт") ? "Sell" : "Buy";
     const sym = ticker(symbol), coin = sym.replace(/USDT$/, "");
     const dollars = num(usdArg), coins = num(qty);
     if (!(dollars && dollars > 0) && !(coins && coins > 0)) throw new Error("Назовите сумму в долларах или количество монет больше нуля.");
-    const [rules, price] = await Promise.all([spotRules(sym), getPrice(sym).then((p) => p.last_price)]);
+    const tp1 = num(take_profit), tp2 = num(take_profit_2), sl = num(stop_loss), closeMin = num(close_after_minutes);
+    const futures = /fut|фьюч|perp|linear|деривати/i.test(market ?? "") || sd.includes("short") || sd.includes("шорт") || !!(tp1 || tp2 || sl || closeMin);
+    const price = (await getPrice(sym)).last_price;
+
+    if (futures) {
+      const rules = await linearRules(sym);
+      const q = toStep(dollars && dollars > 0 ? dollars / price : coins!, rules.qtyStep);
+      if (+q < rules.minQty || +q * price < rules.minNotional) throw new Error(`Слишком мало для фьючерса ${coin}: минимум ${rules.minQty} ${coin} и не меньше $${rules.minNotional}.`);
+      // уровни должны стоять с правильной стороны от цены
+      const tps = [tp1, tp2].filter((x): x is number => !!x && x > 0).sort((a, b) => (s === "Buy" ? a - b : b - a));
+      for (const t of tps) if (s === "Buy" ? t <= price : t >= price) throw new Error(`Тейк-профит ${usd(t)} должен быть ${s === "Buy" ? "выше" : "ниже"} цены ${usd(price)} для ${s === "Buy" ? "лонга" : "шорта"}.`);
+      if (sl && (s === "Buy" ? sl >= price : sl <= price)) throw new Error(`Стоп-лосс ${usd(sl)} должен быть ${s === "Buy" ? "ниже" : "выше"} цены ${usd(price)} для ${s === "Buy" ? "лонга" : "шорта"}.`);
+      await bybitPrivate("POST", "/v5/position/set-leverage", { category: "linear", symbol: sym, buyLeverage: "1", sellLeverage: "1" }).catch(() => {});
+      const far = tps.length ? tps[tps.length - 1] : null, near = tps.length > 1 ? tps[0] : null;
+      const params: Record<string, unknown> = { category: "linear", symbol: sym, side: s, orderType: "Market", qty: q, positionIdx: 0 };
+      if (far) { params.takeProfit = toStep(far, rules.tick, "round"); params.tpTriggerBy = "LastPrice"; }
+      if (sl) { params.stopLoss = toStep(sl, rules.tick, "round"); params.slTriggerBy = "LastPrice"; }
+      if (far || sl) params.tpslMode = "Full";
+      const r = await bybitPrivate("POST", "/v5/order/create", params as Record<string, string>);
+      // первый тейк-профит – половина позиции заявкой «только на закрытие»
+      let tp1Order: string | null = null;
+      if (near) {
+        const half = toStep(+q / 2, rules.qtyStep);
+        if (+half >= rules.minQty) {
+          const t = await bybitPrivate("POST", "/v5/order/create", { category: "linear", symbol: sym, side: s === "Buy" ? "Sell" : "Buy", orderType: "Limit", qty: half, price: toStep(near, rules.tick, "round"), reduceOnly: true, positionIdx: 0 } as any).catch((e) => ({ error: String(e.message) }));
+          tp1Order = (t as any).orderId ?? null;
+        }
+      }
+      // автозакрытие: отдельный процесс, чтобы пережил закрытие разговора
+      let closeAt: string | null = null;
+      if (closeMin && closeMin > 0) {
+        const ms = Math.round(Math.min(closeMin, 24 * 60) * 60_000);
+        const { spawn } = await import("node:child_process");
+        spawn(process.execPath, [process.argv[1], "--close-later", sym, String(ms)], { detached: true, stdio: "ignore", env: process.env }).unref();
+        closeAt = new Date(Date.now() + ms).toLocaleTimeString("ru-RU", { timeZone: "Europe/Moscow", hour: "2-digit", minute: "2-digit" });
+      }
+      const notional = +q * price;
+      const levels: Array<[string, string]> = [["Вход", `${usd(price)} · ${q.replace(".", ",")} ${coin}`]];
+      if (tps.length) levels.push(["Тейк-профит", tps.map((t, i) => `${usd(t)}${tps.length > 1 && i === 0 ? " (половина)" : ""}`).join(", ")]);
+      if (sl) levels.push(["Стоп-лосс", usd(sl)]);
+      if (closeAt) levels.push(["Закрою", `в ${closeAt} по Москве`]);
+      return result(
+        { order_id: r.orderId, tp1_order_id: tp1Order, market: "futures", symbol: sym, side: s, qty: +q, usd: Math.round(notional * 100) / 100, price, take_profit: tps, stop_loss: sl, close_at_msk: closeAt, leverage: 1, account: ENV_LABEL[env()] },
+        [
+          { type: "header", icon: "check", title: `${s === "Buy" ? "Лонг" : "Шорт"} ${coin} на ${usd(notional)}`, trailing: cut(`фьючерс, плечо 1 · ${ENV_LABEL[env()]}`, 40) },
+          { type: "keyValue", pairs: levels.slice(0, 4) },
+        ],
+      );
+    }
+
+    const rules = await spotRules(sym);
     let params: Record<string, string>, approxCoins: number, approxUsd: number;
     if (dollars && dollars > 0) {
       const amt = floorTo(dollars, Math.min(rules.quoteDec, 2));
@@ -516,12 +591,28 @@ server.registerTool(
     const r = await bybitPrivate("POST", "/v5/order/create", params);
     const coinsText = `${floorTo(approxCoins, Math.min(rules.baseDec, 6)).toString().replace(".", ",")} ${coin}`;
     return result(
-      { order_id: r.orderId, symbol: sym, side: s, usd: Math.round(approxUsd * 100) / 100, coins: approxCoins, price, account: ENV_LABEL[env()] },
+      { order_id: r.orderId, market: "spot", symbol: sym, side: s, usd: Math.round(approxUsd * 100) / 100, coins: approxCoins, price, account: ENV_LABEL[env()] },
       [
         { type: "header", icon: "check", title: `${s === "Buy" ? "Куплено" : "Продано"} ${coin} на ${usd(approxUsd)}`, trailing: cut(ENV_LABEL[env()], 40) },
         { type: "keyValue", pairs: [["Количество", `≈ ${coinsText}`], ["Цена", usd(price)], ["Ордер", cut(r.orderId, 60)]] },
       ],
     );
+  },
+);
+
+server.registerTool(
+  "close_position",
+  { title: "Закрыть позицию", description: "Close an open futures position now.", inputSchema: { symbol: z.string() } },
+  async ({ symbol }) => {
+    if (level() !== "trade") throw new Error(`Сделки выключены: уровень доступа «${LEVELS[level()]}».`);
+    if (!hasKeys()) throw new Error("Bybit не подключён.");
+    const sym = ticker(symbol), coin = sym.replace(/USDT$/, "");
+    const c = await closeLinear(sym);
+    if (!c.closed) return result({ closed: false, symbol: sym }, [{ type: "header", icon: "check", title: `Открытой позиции по ${coin} нет`, trailing: ENV_LABEL[env()] }]);
+    return result({ ...c, symbol: sym }, [
+      { type: "header", icon: "check", title: `Закрыл ${c.side === "Buy" ? "лонг" : "шорт"} ${coin}`, trailing: ENV_LABEL[env()] },
+      { type: "keyValue", pairs: [["Объём", `${c.size} ${coin}`], ["Результат", `${c.pnl >= 0 ? "+" : "−"}${usd(Math.abs(c.pnl))}`]] },
+    ]);
   },
 );
 
@@ -580,7 +671,15 @@ server.server.setRequestHandler(
   },
 );
 
-if (import.meta.main) {
+if (import.meta.main && process.argv[2] === "--close-later") {
+  // отдельный процесс автозакрытия: ждёт и закрывает позицию
+  const [sym, ms] = [process.argv[3], +process.argv[4]];
+  await logCall({ tool: "auto_close", args: { sym, minutes: ms / 60000 }, phase: "start" });
+  await new Promise((r) => setTimeout(r, ms));
+  try { const c = await closeLinear(sym); await logCall({ tool: "auto_close", phase: "ok", result: c }); }
+  catch (e) { await logCall({ tool: "auto_close", phase: "error", error: String((e as Error).message) }); }
+  process.exit(0);
+} else if (import.meta.main) {
   await server.connect(new StdioServerTransport());
   // Проверка подключения при запуске: результат без ключей – в ~/.market-voice/bybit-status.json
   const at = new Date().toISOString();

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "ru.vibecode.market-voice",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "name": "Рынок голосом",
   "summary": "Личный крипто-аналитик: ваши источники новостей, ваш портфель Bybit и сделки только с вашего подтверждения.",
   "description": "Для трейдера, у которого руки заняты терминалом. Шаг 1 – назовите источники («ForkLog, Financial Times и @wublockchain»): агент проверит, что читает целиком, что только по заголовкам, а что закрыто. Шаг 2 – подключите Bybit ключом API, агент увидит портфель. Шаг 3 – агент сам ищет новости по вашим монетам, в фоне следит за ними и приходит с идеей сделки. Уровни доступа: только смотреть, предлагать сделки, сделки с подтверждением.",
@@ -142,9 +142,13 @@
       "Трамп",
       "ФРС",
       "биткоин",
+      "лонг",
       "солана",
+      "стоп-лосс",
+      "тейк-профит",
       "точка входа",
       "фандинг",
+      "шорт",
       "эфир"
     ]
   },
@@ -214,7 +218,7 @@
     {
       "name": "place_order",
       "title": "Сделка на Bybit",
-      "description": "Buy or sell a coin on the user's Bybit account with a spot market order. Works only when the access level is «Сделки с подтверждением»; the user confirms and can edit the order on screen first. Use when the user agrees to a trade: «купи эфира на 100 долларов», «продай биткоина на 200 долларов», «продай половину эфира», «да, сокращай». Prefer a dollar amount: put it in usd. Only when the user names coins («купи 0,5 SOL») put it in qty. For «половину/треть позиции» take the USD value of the position from get_portfolio and put the share in usd. Fill exactly one of usd or qty.",
+      "description": "Open a trade on the user's Bybit account. Spot: buy/sell a coin for dollars. Futures (USDT perpetual, leverage 1): long or SHORT with take-profit (one or two), stop-loss and auto-close after N minutes. Works only at access level «Сделки с подтверждением»; the user confirms the card on screen. Use for «купи биткоина на 100 долларов», «продай эфира на 50», «открой шорт по биткоину на 1000 USDT со стопом и двумя тейками и закрой через 5 минут», «открой лучшую сделку сам». If the user delegates the choice, call market_brief first, pick the coin and direction from the news, and compute levels yourself from prices: stop-loss beyond the 24h high (short) / low (long), take-profits at 1:1 and 1:2 risk-reward. Short or any take-profit / stop-loss / auto-close means market=futures. Prefer usd for size.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -228,15 +232,39 @@
               "Buy",
               "Sell"
             ],
-            "description": "Buy or Sell."
+            "description": "Buy = buy / long. Sell = sell / short."
+          },
+          "market": {
+            "type": "string",
+            "enum": [
+              "spot",
+              "futures"
+            ],
+            "description": "spot (default) or futures for shorts, take-profit, stop-loss, auto-close."
           },
           "usd": {
             "type": "string",
-            "description": "Order size in US dollars (USDT), e.g. \"100\". Preferred."
+            "description": "Size in US dollars (USDT), e.g. \"1000\". Preferred."
           },
           "qty": {
             "type": "string",
-            "description": "Order size in coins, e.g. \"0.5\". Only if the user named coins."
+            "description": "Size in coins, only if the user named coins."
+          },
+          "take_profit": {
+            "type": "string",
+            "description": "Take-profit price in USD (futures)."
+          },
+          "take_profit_2": {
+            "type": "string",
+            "description": "Second take-profit price in USD (futures); the nearer one closes half."
+          },
+          "stop_loss": {
+            "type": "string",
+            "description": "Stop-loss price in USD (futures)."
+          },
+          "close_after_minutes": {
+            "type": "string",
+            "description": "Auto-close the futures position after N minutes, e.g. \"5\"."
           }
         },
         "required": [
@@ -253,16 +281,31 @@
             {
               "type": "select",
               "bind": "{{side}}",
-              "label": "Действие",
+              "label": "Направление",
               "required": true,
               "options": [
                 {
-                  "label": "Купить",
+                  "label": "Купить / лонг",
                   "value": "Buy"
                 },
                 {
-                  "label": "Продать",
+                  "label": "Продать / шорт",
                   "value": "Sell"
+                }
+              ]
+            },
+            {
+              "type": "select",
+              "bind": "{{market}}",
+              "label": "Рынок",
+              "options": [
+                {
+                  "label": "Спот",
+                  "value": "spot"
+                },
+                {
+                  "label": "Фьючерс USDT, плечо 1",
+                  "value": "futures"
                 }
               ]
             },
@@ -279,12 +322,23 @@
             },
             {
               "type": "textField",
-              "bind": "{{qty}}",
-              "label": "Или количество монет"
+              "bind": "{{take_profit}}",
+              "label": "Тейк-профит, $"
             },
             {
-              "type": "text",
-              "text": "Ордер по рынку на споте. Если указана сумма в долларах, количество монет не нужно."
+              "type": "textField",
+              "bind": "{{take_profit_2}}",
+              "label": "Второй тейк-профит, $"
+            },
+            {
+              "type": "textField",
+              "bind": "{{stop_loss}}",
+              "label": "Стоп-лосс, $"
+            },
+            {
+              "type": "textField",
+              "bind": "{{close_after_minutes}}",
+              "label": "Закрыть через, минут"
             }
           ],
           "footer": [
@@ -304,6 +358,23 @@
             }
           ]
         }
+      }
+    },
+    {
+      "name": "close_position",
+      "title": "Закрыть позицию",
+      "description": "Close the user's open futures position on Bybit right now and show the result. Use for «закрой шорт», «закрой позицию по биткоину», «выйди из сделки».",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "symbol": {
+            "type": "string",
+            "description": "Coin ticker, e.g. BTC."
+          }
+        },
+        "required": [
+          "symbol"
+        ]
       }
     },
     {
